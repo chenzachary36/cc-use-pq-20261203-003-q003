@@ -17,6 +17,12 @@ CREATE TABLE plans (
   preflight TEXT NOT NULL,
   progress TEXT NOT NULL
 ) STRICT;
+CREATE TABLE closures (
+  id TEXT PRIMARY KEY,
+  document TEXT NOT NULL,
+  preflight TEXT NOT NULL,
+  progress TEXT NOT NULL
+) STRICT;
 CREATE TABLE events (
   sequence INTEGER PRIMARY KEY,
   previous TEXT NOT NULL,
@@ -25,15 +31,28 @@ CREATE TABLE events (
 ) STRICT;
 `;
 
+const closureTable = `
+CREATE TABLE closures (
+  id TEXT PRIMARY KEY,
+  document TEXT NOT NULL,
+  preflight TEXT NOT NULL,
+  progress TEXT NOT NULL
+) STRICT;
+`;
+
 export function database(file) {
   const sql = new DatabaseSync(file);
   try {
     sql.exec('PRAGMA busy_timeout=4000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;');
     const version = sql.prepare('PRAGMA user_version').get().user_version;
-    must(version === 0 || version === 1, 'unsupported_database', '不支持的记录库版本');
+    must(version === 0 || version === 1 || version === 2, 'unsupported_database', '不支持的记录库版本');
     if (version === 0) {
       sql.exec(schema);
-      sql.exec('PRAGMA user_version=1');
+      sql.exec('PRAGMA user_version=2');
+    }
+    if (version === 1) {
+      sql.exec(closureTable);
+      sql.exec('PRAGMA user_version=2');
     }
     sql.exec('COMMIT');
   } catch (error) {
@@ -105,6 +124,19 @@ export function insertPlan(db, plan) {
 
 export function updatePlan(db, plan) {
   db.execute('UPDATE plans SET progress=? WHERE id=?', JSON.stringify(plan.progress), plan.document.id);
+}
+
+export function fetchClosure(db, name) {
+  return unpack(db.first('SELECT document,preflight,progress FROM closures WHERE id=?', name));
+}
+
+export function insertClosure(db, closure) {
+  db.execute('INSERT INTO closures VALUES (?,?,?,?)', closure.document.id,
+    JSON.stringify(closure.document), JSON.stringify(closure.preflight), JSON.stringify(closure.progress));
+}
+
+export function updateClosure(db, closure) {
+  db.execute('UPDATE closures SET progress=? WHERE id=?', JSON.stringify(closure.progress), closure.document.id);
 }
 
 export function workspace(db) {

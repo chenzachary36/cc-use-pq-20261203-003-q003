@@ -1,13 +1,16 @@
-import { contracts } from '../policy/contracts.js';
+import { contractFlows, contracts } from '../policy/contracts.js';
 import { normalizeTopology } from '../policy/topology.js';
+import { closureDocument, closureReport } from '../policy/closures.js';
 import { array, checkHash, date, description, digest, id, indexed, must, number, object, options, ordered } from '../policy/values.js';
 import { review } from '../verification/review.js';
 import { compareObservations } from '../verification/observations.js';
+import { evaluateReport, preflightClosure, residue } from '../verification/closure.js';
 import { verifyHistory } from './verification.js';
 import { restorationReport } from './recovery.js';
 import { append, ledger } from './history.js';
 import { applyStage, inspectPlan, normalizePlan } from './plan.js';
-import { database, fetchPlan, insertPlan, patchWorkspace, snapshot, updatePlan, workspace } from './store.js';
+import { database, fetchClosure, fetchPlan, insertClosure, insertPlan, patchWorkspace,
+  snapshot, updateClosure, updatePlan, workspace } from './store.js';
 
 function member(raw) {
   object(raw, ['id', 'role']);
@@ -38,8 +41,19 @@ function needPlan(db, name) {
   return plan;
 }
 
+function needClosure(db, name) {
+  const closure = fetchClosure(db, id(name));
+  must(closure, 'unknown_closure', '没有该收口登记');
+  return closure;
+}
+
 function publicPlan(plan) {
   return { id: plan.document.id, requested: plan.document, review: plan.preflight, ...plan.progress };
+}
+
+function publicClosure(closure) {
+  return { id: closure.document.id, requested: closure.document, review: closure.preflight,
+    ...closure.progress };
 }
 
 export function openReview(file, clock = () => new Date().toISOString()) {
@@ -71,7 +85,7 @@ export function openReview(file, clock = () => new Date().toISOString()) {
           must(row.identity === identity, 'already_initialized', '该记录库已绑定其他基线');
           return { current: workspace(db).current, replayed: true };
         }
-        const state = { current, active: null, promised, operators };
+        const state = { current, active: null, closing: null, promised, operators };
         db.execute('INSERT INTO workspace VALUES (1,?,?)', identity, JSON.stringify(state));
         record(db, current, net);
         writeEvent('initialized', { fingerprint: current, obligations: digest(promised) });
@@ -180,11 +194,114 @@ export function openReview(file, clock = () => new Date().toISOString()) {
         return publicPlan(plan);
       });
     },
+    closeAccess(operator, input) {
+      return db.write(() => {
+        const instance = workspace(db);
+        const actor = role(instance, operator, 'safety');
+        const document = closureDocument(input);
+        must(document.base === instance.current, 'base_mismatch', '收口引用了过期基线');
+        must(!instance.closing, 'closure_unavailable', '已有未经最终核对的收口');
+        const existing = fetchClosure(db, document.id);
+        if (existing) {
+          must(digest(existing.document) === digest(document) && existing.progress.author === actor,
+            'duplicate_closure', '该收口编号已用于其他登记');
+          return publicClosure(existing);
+        }
+        const table = preflightClosure(loadSnapshot(db, instance.current), instance.promised, document);
+        must(table.pass, 'unsafe_closure', '收口预检未满足：保留会话或新建拒绝不成立');
+        const progress = { author: actor, status: 'active', cursor: 0, reports: [], cleared: null };
+        insertClosure(db, { document, preflight: table, progress });
+        patchWorkspace(db, instance, { closing: document.id });
+        writeEvent('closed-access', { closure: document.id, actor, gate: document.gate,
+          deadline: document.deadline, digest: digest(document), retained: table.counts.retained });
+        return publicClosure({ document, preflight: table, progress });
+      });
+    },
+    observeConnections(name, input) {
+      const report = closureReport(input);
+      return db.write(() => {
+        const instance = workspace(db);
+        const closure = needClosure(db, name);
+        const { progress, preflight, document } = closure;
+        const checkpoint = digest({ report, preflight: digest(preflight) });
+        const prior = progress.reports.find(item => item.checkpoint === checkpoint);
+        if (prior) {
+          return publicClosure(closure);
+        }
+        must(instance.closing === name && progress.status === 'active',
+          'unexpected_closure_observation', '当前没有可核对的收口');
+        must(report.snapshot === instance.current, 'observation_snapshot_mismatch',
+          '观察不是针对当前认可的拓扑');
+        const evaluated = evaluateReport(loadSnapshot(db, instance.current), instance.promised,
+          document, preflight, report);
+        const entry = {
+          checkpoint,
+          report,
+          snapshot: report.snapshot,
+          from: report.from,
+          until: report.until,
+          pass: evaluated.pass,
+          counts: evaluated.counts,
+          retained: evaluated.retained,
+          released: evaluated.released,
+          rejected: evaluated.rejected,
+          problems: evaluated.problems
+        };
+        progress.reports.push(entry);
+        if (!evaluated.pass) {
+          progress.status = 'halted';
+        } else {
+          progress.cursor = progress.reports.length;
+          const closed = date(report.until) > document.deadlineMillis;
+          progress.status = closed ? 'closed' : 'active';
+        }
+        updateClosure(db, closure);
+        writeEvent(evaluated.pass ? 'connection-report' : 'connection-halt',
+          { closure: name, report: checkpoint, pass: evaluated.pass, until: report.until });
+        return publicClosure(closure);
+      });
+    },
+    approveClosure(operator, name, finalHash) {
+      const fingerprint = checkHash(finalHash);
+      return db.write(() => {
+        const instance = workspace(db);
+        const actor = role(instance, operator, 'safety');
+        const closure = needClosure(db, name);
+        const { progress, preflight, document } = closure;
+        must(progress.author !== actor, 'separate_review', '收口登记与核对需要不同职责');
+        must(fingerprint === digest({ preflight: digest(preflight), document: digest(document),
+          reports: progress.reports.map(row => row.checkpoint) }),
+          'candidate_mismatch', '核对对象并非本轮收口记录');
+        if (progress.cleared?.actor === actor) {
+          return publicClosure(closure);
+        }
+        must(instance.closing === name && progress.status === 'closed' && progress.cursor > 0,
+          'approval_unavailable', '收口尚未到截止时间或没有观察');
+        const residueCheck = residue(document, progress.reports.at(-1).report);
+        must(residueCheck.pass, 'closure_residue', '截止后仍有未清退的现场状态');
+        const cleared = { actor, at: time(), residue: residueCheck };
+        progress.cleared = cleared;
+        progress.status = 'cleared';
+        updateClosure(db, closure);
+        patchWorkspace(db, instance, { closing: null });
+        writeEvent('closure-cleared', { closure: name, actor, fingerprint,
+          deadline: document.deadline, residue: residueCheck.pass });
+        return publicClosure(closure);
+      });
+    },
     status(name) {
       return db.read(() => {
         const instance = workspace(db);
         return { current: instance.current, active: instance.active,
+          closing: instance.closing ?? null,
           plan: name === undefined ? null : publicPlan(needPlan(db, name)) };
+      });
+    },
+    closureStatus(name) {
+      return db.read(() => {
+        const instance = workspace(db);
+        return { current: instance.current, closing: instance.closing ?? null,
+          closure: name === undefined ? null : publicClosure(needClosure(db, name)) };
       });
     },
     inspect(name) {

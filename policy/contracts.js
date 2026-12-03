@@ -57,6 +57,23 @@ export function flowKey(flow) {
   return `${flow.source.id}/${flow.destination.id}/${flow.protocol}/${flow.port}`;
 }
 
+const normalizedFlows = new WeakMap();
+
+export function contractFlows(net, promised) {
+  const known = normalizedFlows.get(net);
+  if (known && known.promised === promised) {
+    return known.flows;
+  }
+  const flows = new Map();
+  for (const clause of promised) {
+    for (const flow of expansion(net, clause)) {
+      flows.set(flowKey(flow), { clause, flow });
+    }
+  }
+  normalizedFlows.set(net, { promised, flows });
+  return flows;
+}
+
 export function claimLabel(flow) {
   return { from: flow.source.id, to: flow.destination.id, protocol: flow.protocol, port: flow.port };
 }

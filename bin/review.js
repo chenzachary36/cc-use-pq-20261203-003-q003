@@ -16,6 +16,10 @@ const help = {
     'approve 记录库 安全审核员 方案编号 末阶段指纹',
     'observe 记录库 观察员 方案编号 现场观察',
     'reconcile 记录库 安全审核员 方案编号 恢复观察',
+    'close 记录库 安全审核员 收口登记',
+    'connections 记录库 收口编号 连接报告',
+    'clear-closure 记录库 安全审核员 收口编号 核对指纹',
+    'closure 记录库 收口编号',
     'restore-report 记录库 方案编号',
     'status 记录库 [方案编号]',
     'inspect 记录库 [快照指纹]',
@@ -61,6 +65,18 @@ async function handle(api, action, args) {
     case 'reconcile':
       arity(args, 3);
       return api.reconcile(one, two, await input(three));
+    case 'close':
+      arity(args, 2);
+      return api.closeAccess(one, await input(two));
+    case 'connections':
+      arity(args, 2);
+      return api.observeConnections(one, await input(two));
+    case 'clear-closure':
+      arity(args, 3);
+      return api.approveClosure(one, two, three);
+    case 'closure':
+      arity(args, 0, 1);
+      return api.closureStatus(one);
     case 'restore-report':
       arity(args, 1);
       return api.previewRestoration(one);
